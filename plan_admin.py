@@ -131,6 +131,46 @@ def label(v: planning.PlanView) -> str:
     return f"{v.row.id:>3}  {v.row.scheduled_date.strftime('%a %d %b')}  {stale}{_summary(v)}"
 
 
+def _on_calendar(v: planning.PlanView) -> bool:
+    r = v.row
+    return r.status == "scheduled" and r.enacted_date == r.scheduled_date
+
+
+def calendar_report(views: list[planning.PlanView], today: date) -> list[str]:
+    """One line per upcoming row saying plainly whether it is going to Garmin."""
+    lines = []
+    for v in views:
+        if v.row.scheduled_date < today:
+            continue
+        if v.row.skip:
+            state = "skipped — not going to Garmin"
+        elif v.approval == "stale":
+            state = "changed since approval — re-approve"
+        elif v.approval == "unapproved":
+            state = "NOT approved — not going to Garmin"
+        elif _on_calendar(v):
+            state = "on your Garmin calendar"
+        else:
+            state = "approved, not published yet — run publish"
+        lines.append(f"{label(v).strip()}  →  {state}")
+    return lines
+
+
+def needs_publish(views: list[planning.PlanView], today: date) -> bool:
+    """An approved row not on the calendar yet, or a skipped row still on it."""
+    if any(not v.row.skip and v.approval == "approved" and not _on_calendar(v) for v in views):
+        return True
+    return any(v.row.enacted_date >= today for v in planning.cancellations(views))
+
+
+def _print_calendar(conn: psycopg.Connection) -> None:
+    today = date.today()
+    lines = calendar_report(planning.load_plan(conn, since=today), today)
+    print("\nUpcoming plan rows:" if lines else "\nNo upcoming plan rows.")
+    for line in lines:
+        print(f"  {line}")
+
+
 def skip_rows(conn: psycopg.Connection, plan_ids: list[int]) -> int:
     """Cancel rows (skip = true). The next enact removes any that are
     already on the Garmin calendar."""
@@ -156,7 +196,9 @@ def review(conn: psycopg.Connection, ask_approve, ask_skip, confirm, *, today: d
     to_skip = set(ask_skip(rest) or []) if rest else set()
     leave = [cid for _, cid in rest if cid not in to_skip]
     if not to_approve and not to_skip:
-        print("Nothing selected — no changes.")
+        print("\nNothing approved (tick rows with space, then enter). These will NOT go to your Garmin calendar:")
+        for text, _ in choices:
+            print(f"  {text.strip()}")
         return ""
     ordered = [cid for _, cid in choices]
     parts = [f"{verb} {', '.join(str(i) for i in ordered if i in ids)}"
@@ -174,6 +216,11 @@ def review(conn: psycopg.Connection, ask_approve, ask_skip, confirm, *, today: d
         print(line)
     if to_skip:
         print(f"Skipped {skip_rows(conn, sorted(to_skip))} row(s).")
+    if leave:
+        print("Not approved — these will NOT go to your Garmin calendar:")
+        for text, cid in rest:
+            if cid in leave:
+                print(f"  {text.strip()}")
     return summary
 
 
@@ -197,10 +244,14 @@ def publish(run=subprocess.run) -> int:
     return 0
 
 
-def _offer_publish() -> None:
+def _offer_publish(conn: psycopg.Connection) -> None:
     import questionary
-    if questionary.confirm("Publish approved rows to Garmin now? (you'll confirm each step)", default=True).ask():
+    today = date.today()
+    if not needs_publish(planning.load_plan(conn, since=today), today):
+        print("\nNothing new to publish.")
+    elif questionary.confirm("Publish approved rows to Garmin now? (you'll confirm each step)", default=True).ask():
         publish()
+    _print_calendar(conn)
 
 
 def _interactive_review(conn: psycopg.Connection, yes: bool, note: str | None) -> None:
@@ -223,13 +274,13 @@ def _interactive_review(conn: psycopg.Connection, yes: bool, note: str | None) -
 
     def confirm(summary: str) -> bool:
         print(f"\n{summary}")
-        return yes or bool(questionary.confirm("Apply this?", default=False).ask())
+        return yes or bool(questionary.confirm("Apply this?", default=True).ask())
 
     review(conn, ask("Approve which rows?"), ask("Cancel (skip) any of the rest? (enter = leave them)"),
            confirm, note=note)
-    # Offered even when nothing new was approved: rows approved earlier may
+    # Checked even when nothing new was approved: rows approved earlier may
     # still be waiting to be uploaded/scheduled.
-    _offer_publish()
+    _offer_publish(conn)
 
 
 def _confirmed(yes_flag: bool) -> bool:
@@ -275,7 +326,10 @@ def main() -> None:
 
     load_dotenv()
     if args.cmd == "publish":
-        sys.exit(publish())
+        code = publish()
+        with psycopg.connect(os.environ["DATABASE_URL"]) as conn:
+            _print_calendar(conn)
+        sys.exit(code)
     with psycopg.connect(os.environ["DATABASE_URL"]) as conn:
         if args.cmd == "list":
             _print_list(conn, args.all)

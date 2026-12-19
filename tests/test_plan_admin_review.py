@@ -88,3 +88,70 @@ def test_malformed_pair_falls_back_to_the_name():
     bad = {"kind": "strength", "name": "Odd", "description": None,
            "params": {"exercises": [{"sets": 3, "pair": [{"exercise": "DUMBBELL_ROW", "reps": 10}]}]}}
     assert "Odd" in plan_admin.label(_view(7, TODAY, protocol=bad))
+
+
+def _enacted(view, *, status="scheduled", enacted=True):
+    from dataclasses import replace
+    row = replace(view.row, status=status, enacted_date=view.row.scheduled_date if enacted else None,
+                  schedule_id=1 if enacted else None, resolved_workout_id=2 if enacted else None)
+    return type(view)(row, view.proto_hash, fingerprint(row, "h") if view.approved_fingerprint else None,
+                      view.protocol, view.library_name)
+
+
+def test_calendar_report_says_plainly_what_is_and_is_not_going_to_garmin():
+    views = [
+        _view(1, date(2026, 10, 14), approved="fresh"),                 # past: left out
+        _enacted(_view(2, TODAY, approved="fresh", protocol=HANG)),
+        _view(3, date(2026, 10, 16), approved="fresh"),
+        _view(4, date(2026, 10, 17)),
+        _view(5, date(2026, 10, 18), approved="stale"),
+        _view(6, date(2026, 10, 19), approved="fresh", skip=True),
+    ]
+    lines = plan_admin.calendar_report(views, TODAY)
+    assert len(lines) == 5 and not any(l.lstrip().startswith("1 ") for l in lines)
+    by_id = {int(l.split()[0]): l for l in lines}
+    assert "on your Garmin calendar" in by_id[2] and "Finger max hangs" in by_id[2]
+    assert "approved, not published yet" in by_id[3]
+    assert "NOT approved" in by_id[4]
+    assert "changed since approval" in by_id[5]
+    assert "skipped" in by_id[6]
+
+
+def test_needs_publish_only_when_something_is_waiting_for_garmin():
+    on_cal = _enacted(_view(2, TODAY, approved="fresh"))
+    assert not plan_admin.needs_publish([on_cal, _view(4, TODAY), _view(5, TODAY, approved="stale")], TODAY)
+    assert plan_admin.needs_publish([on_cal, _view(3, TODAY, approved="fresh")], TODAY)
+    cancelled = _enacted(_view(6, TODAY, approved="fresh", skip=True))
+    assert plan_admin.needs_publish([cancelled], TODAY), "a skipped row still on the calendar must be removed"
+    assert not plan_admin.needs_publish([_view(7, TODAY, approved="fresh", skip=True)], TODAY)
+
+
+class _Conn:
+    def __init__(self):
+        self.sql = []
+
+    def execute(self, sql, args=None):
+        self.sql.append(sql)
+        return type("C", (), {"rowcount": 1})()
+
+    def commit(self):
+        pass
+
+
+def test_review_warns_loudly_when_nothing_is_approved(monkeypatch, capsys):
+    rows = [_view(30, TODAY, protocol=STRENGTH), _view(31, date(2026, 10, 18), protocol=HANG)]
+    monkeypatch.setattr(plan_admin.planning, "load_plan", lambda conn, since: rows)
+    plan_admin.review(_Conn(), lambda c: [], lambda c: [], lambda s: True, today=TODAY)
+    out = capsys.readouterr().out
+    assert "Nothing approved" in out and "NOT go to your Garmin calendar" in out
+    assert " 30 " in out and " 31 " in out
+
+
+def test_review_names_rows_left_unapproved(monkeypatch, capsys):
+    rows = [_view(30, TODAY, protocol=STRENGTH), _view(31, date(2026, 10, 18), protocol=HANG)]
+    monkeypatch.setattr(plan_admin.planning, "load_plan", lambda conn, since: rows)
+    monkeypatch.setattr(plan_admin, "approve_views", lambda conn, views, note: [f"approved plan {v.row.id}" for v in views])
+    plan_admin.review(_Conn(), lambda c: [30], lambda c: [], lambda s: True, today=TODAY)
+    out = capsys.readouterr().out
+    assert "approved plan 30" in out
+    assert "Not approved" in out and " 31 " in out.split("Not approved", 1)[1]
